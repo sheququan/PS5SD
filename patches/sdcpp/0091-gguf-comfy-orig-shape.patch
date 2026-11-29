@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Sun, 29 Nov 2026 22:40:00 +0800
+Subject: [PATCH] gguf: the original shape ComfyUI-GGUF keeps for a tensor
+
+ComfyUI-GGUF stores some tensors flattened, such as 1-D copies of 2-D
+weights it keeps in F32, and records each tensor's PyTorch shape under
+`comfy.gguf.orig_shape.<tensor name>`. The reader took those tensors with
+their flattened shape, so a file converted that way failed to load.
+
+MiniMax-H3 shows it in the output head: video_patch_proj.weight is read
+flattened, the latent-channel count taken from its first dimension comes
+out four times too large, and final_layer.video_out.weight then fails the
+patch-dimension check with "invalid MiniMax-H3 output head shape". The
+Sulphur-3 GGUFs carry 57 of these keys, the four the head reads included.
+
+A tensor with the key is now taken with that shape, when it has the same
+element count and a first dimension the block size divides; a 5-D shape is
+folded as the safetensors reader folds it. Files without the key are read
+as before.
+
+From leejet/stable-diffusion.cpp#2326 (open, by T-R3x3r), which applies to
+32d516c as it stands.
+---
+ src/model_io/gguf_io.cpp | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/src/model_io/gguf_io.cpp b/src/model_io/gguf_io.cpp
+index 8120131ea6..b1855af55d 100644
+--- a/src/model_io/gguf_io.cpp
++++ b/src/model_io/gguf_io.cpp
+@@ -19,6 +19,40 @@ static void set_error(std::string* error, const std::string& message) {
+     }
+ }
+ 
++// ComfyUI-GGUF stores some tensors flattened and keeps their PyTorch shape
++// under this key.
++static bool apply_comfy_orig_shape(gguf_context* ctx, TensorStorage& tensor_storage) {
++    int64_t key = gguf_find_key(ctx, ("comfy.gguf.orig_shape." + tensor_storage.name).c_str());
++    if (key < 0) {
++        return true;
++    }
++    if (gguf_get_kv_type(ctx, key) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ctx, key) != GGUF_TYPE_INT32) {
++        return false;
++    }
++    size_t n_dims = gguf_get_arr_n(ctx, key);
++    if (n_dims == 0 || n_dims > SD_MAX_DIMS) {
++        return false;
++    }
++    const auto* dims = static_cast<const int32_t*>(gguf_get_arr_data(ctx, key));
++    std::vector<int64_t> shape(dims, dims + n_dims);
++    if (shape.size() == 5) {
++        shape = {shape[0] * shape[1], shape[2], shape[3], shape[4]};
++    }
++    TensorStorage reshaped(tensor_storage.name,
++                           tensor_storage.type,
++                           shape.data(),
++                           static_cast<int>(shape.size()),
++                           tensor_storage.file_index,
++                           tensor_storage.offset);
++    reshaped.reverse_ne();
++    if (reshaped.nelements() != tensor_storage.nelements() ||
++        reshaped.ne[0] % ggml_blck_size(reshaped.type) != 0) {
++        return false;
++    }
++    tensor_storage = reshaped;
++    return true;
++}
++
+ bool is_gguf_file(const std::string& file_path) {
+     std::ifstream file(std::filesystem::u8path(file_path), std::ios::binary);
+     if (!file.is_open()) {
+@@ -97,6 +131,12 @@ bool read_gguf_file(const std::string& file_path,
+         size_t offset      = data_offset + gguf_get_tensor_offset(ctx_gguf_, i);
+ 
+         TensorStorage tensor_storage(name, dummy->type, dummy->ne, ggml_n_dims(dummy), 0, offset);
++        if (!apply_comfy_orig_shape(ctx_gguf_, tensor_storage)) {
++            gguf_free(ctx_gguf_);
++            ggml_free(ctx_meta_);
++            set_error(error, "invalid original shape for tensor '" + name + "'");
++            return false;
++        }
+ 
+         if (ggml_nbytes(dummy) != tensor_storage.nbytes()) {
+             gguf_free(ctx_gguf_);
+-- 
+2.43.0
+
