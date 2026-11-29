@@ -73,7 +73,7 @@ jobs:
 
       - name: Dependencies (PS5_Vulkan, RADV, payload SDK, ps5-opengl)
         env:
-          PS5SD_DISPLAY: "1"
+          PS5SD_DISPLAY: "0"
         run: |
           docker run --rm --platform linux/amd64 -e PS5SD_DISPLAY -v "$PWD":/work -w /work "$IMAGE" \
             bash -c 'git config --global --add safe.directory "*" && scripts/setup-deps.sh'
@@ -105,7 +105,7 @@ jobs:
       - name: Build the title
         if: steps.have.outputs.build == 'true'
         env:
-          PS5SD_DISPLAY: "1"
+          PS5SD_DISPLAY: "0"
         run: |
           docker run --rm --platform linux/amd64 -e PS5SD_DISPLAY -v "$PWD":/work -w /work "$IMAGE" \
             bash -c 'git config --global --add safe.directory "*" && scripts/build-app.sh'
