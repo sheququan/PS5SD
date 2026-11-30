@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Mon, 30 Nov 2026 21:50:00 +0800
+Subject: [PATCH] h3: a video model may take the 4B encoder behind the
+ projection
+
+MiniMax-H3 wants a Qwen3-VL-32B truncated to 50 layers as its text
+encoder: 12 GB at Q3_K_M, which leaves nothing for the 20B transformer in
+the 11.44 GiB the title has. P-H3-Image already runs the same DiT with a
+Qwen3-VL-4B and a learned projection from its 5 layers to the 5120 the
+DiT reads; the reader has that projection (PH3ImageTextConnector) and
+applies it after the LLM, but only when the version is P-H3-Image.
+
+Three things kept a video H3 from using it:
+
+- model_loader took any model with a connector for P-H3-Image, so a video
+  H3 with --embeddings-connectors was built as the image pipeline and
+  asked for the single-frame VAE. Only a connector inside the diffusion
+  model's own file says P-H3-Image now; one passed beside it does not.
+- name_conversion left `embeddings_connectors.` with no prefix for any
+  version but P-H3-Image, so the projection's tensors did not land under
+  `text_encoders.ph3_image_connector.` where the runner reads them.
+- the conditioner built the projection, and asked the LLM for the 5 layers
+  it maps, only for P-H3-Image.
+
+A video H3 keeps its own detection now: the audio heads in the DiT, the
+video VAE, and no connector in the file make it MINIMAX_H3 either way.
+With a 32B encoder and no connector nothing changes.
+---
+ src/model_loader.cpp             |  9 +++++----
+ src/name_conversion.cpp          |  3 ++-
+ src/conditioning/conditioner.hpp | 16 +++++++++++-----
+ 3 files changed, 15 insertions(+), 9 deletions(-)
+
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -589,16 +589,14 @@
+             if (decoder != tensor_storage_map.end() && decoder->second.ne[1] == 768) {
+                 return VERSION_P_H3_IMAGE;
+             }
+-            for (const std::string prefix : {"", "embeddings_connectors."}) {
++            // A connector inside the diffusion model's own file says P-H3-Image.
++            // One passed with --embeddings-connectors is also how a video H3
++            // takes a smaller text encoder, so it says nothing about the version.
++            for (const std::string prefix : {""}) {
+                 if (tensor_storage_map.count(prefix + "text_encoders.ph3_image_connector.proj.weight") ||
+                     tensor_storage_map.count(prefix + "text_encoders.llm.text_connector.proj.weight")) {
+                     return VERSION_P_H3_IMAGE;
+                 }
+             }
+-            auto connector = tensor_storage_map.find("embeddings_connectors.proj.weight");
+-            if (connector != tensor_storage_map.end() && connector->second.logical_ne0() == 12800 &&
+-                connector->second.ne[1] == 5120 && tensor_storage_map.count("embeddings_connectors.sink_embedding")) {
+-                return VERSION_P_H3_IMAGE;
+-            }
+             return VERSION_MINIMAX_H3;
+         }
+diff --git a/src/name_conversion.cpp b/src/name_conversion.cpp
+--- a/src/name_conversion.cpp
++++ b/src/name_conversion.cpp
+@@ -1741,7 +1741,8 @@
+ 
+     const std::vector<std::pair<std::string, std::string>> connector_prefix_map = {
+         {"embeddings_connectors.text_encoders.", "text_encoders."},
+-        {"embeddings_connectors.", version == VERSION_P_H3_IMAGE ? "text_encoders.ph3_image_connector." : ""},
++        {"embeddings_connectors.",
++         version == VERSION_P_H3_IMAGE || version == VERSION_MINIMAX_H3 ? "text_encoders.ph3_image_connector." : ""},
+     };
+     replace_with_prefix_map(name, connector_prefix_map);
+ 
+diff --git a/src/conditioning/conditioner.hpp b/src/conditioning/conditioner.hpp
+--- a/src/conditioning/conditioner.hpp
++++ b/src/conditioning/conditioner.hpp
+@@ -2031,9 +2031,14 @@
+                                                enable_vision,
+                                                weight_manager);
+-        if (version == VERSION_P_H3_IMAGE) {
++        // A MiniMax-H3 video model may take the 4B encoder behind the same learned
++        // projection P-H3-Image uses, passed with --embeddings-connectors.
++        const bool ph3_connector_weights =
++            tensor_storage_map.count("text_encoders.ph3_image_connector.proj.weight") != 0 ||
++            tensor_storage_map.count("embeddings_connectors.proj.weight") != 0;
++        if (version == VERSION_P_H3_IMAGE || (version == VERSION_MINIMAX_H3 && ph3_connector_weights)) {
+             if (llm->config.num_layers != 36 || llm->config.hidden_size != 2560) {
+-                throw std::runtime_error("P-H3-Image requires the Qwen3-VL-4B text encoder");
++                throw std::runtime_error("this projection needs the Qwen3-VL-4B text encoder");
+             }
+             ph3_connector = std::make_shared<PH3ImageTextConnectorRunner>(backend, tensor_storage_map, weight_manager);
+         }
+         int pad_id = 151643;
+@@ -2494,6 +2499,7 @@
+             prompt_template_encode_start_idx = 0;
+             // The final tap is normalized; LLMRunner exposes it at num_layers + 1.
+-            out_layers        = version == VERSION_P_H3_IMAGE ? std::set<int>{13, 19, 25, 31, 37} : std::set<int>{50};
++            out_layers        = (version == VERSION_P_H3_IMAGE || ph3_connector) ? std::set<int>{13, 19, 25, 31, 37}
++                                                                                : std::set<int>{50};
+             prompt_attn_range = {0, 0};
+ 
+             if (llm->enable_vision) {
+-- 
+2.43.0
+
