@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 2 Dec 2026 01:45:00 +0800
+Subject: [PATCH] h3: log the audio packing, the sequence and every block
+
+The forward dies between the video patch embed and the packed sequence. This
+brackets each call in that window: the audio rows, the pack, the audio patch
+projection, refine_context either side, one line per sequence segment with
+the running token width, then time embedding, RoPE, and every transformer
+block with its qkv, attention and output either side.
+
+One run now names the call instead of the region, and if it reaches the
+blocks it names the block.
+---
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+index 7cee329..7b3bda6 100644
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -627,10 +627,16 @@ namespace MiniMaxH3 {
+             auto modulate = [&](ggml_tensor* value, const std::vector<ggml_tensor*>& row, int shift, int scale) {
+                 return ggml_ext_modulate(ctx, value, row[shift], row[scale]);
+             };
++            LOG_INFO("H3 blk: qkv begin segs=%zu", segments.size());
+             auto qkv      = attn->project_qkv(ctx, inputs, [&](ggml_tensor* input, size_t i) {
+                 return modulate(norm1->forward(ctx, input), rows[i], 0, 1);
+             });
++            LOG_INFO("H3 blk: qkv ok parts=%zu ne0=%lld ne1=%lld",
++                     qkv.size(),
++                     qkv.empty() ? (long long) 0 : (long long) qkv[0]->ne[0],
++                     qkv.empty() ? (long long) 0 : (long long) qkv[0]->ne[1]);
+             auto attended = attn->attend(ctx, qkv, pe);
++            LOG_INFO("H3 blk: attend ok ne=[%lld,%lld]", (long long) attended->ne[0], (long long) attended->ne[1]);
+             std::vector<ggml_tensor*> projections;
+             for (const auto& segment : segments) {
+                 auto part = ggml_ext_slice(ctx, attended, 1, segment.start, segment.end, false);
+@@ -644,6 +650,7 @@ namespace MiniMaxH3 {
+                 h             = ggml_add(ctx->ggml_ctx, residual, ggml_mul(ctx->ggml_ctx, mlp->forward(ctx, h), rows[i][5]));
+                 output        = output == nullptr ? h : ggml_concat(ctx->ggml_ctx, output, h, 1);
+             }
++            LOG_INFO("H3 blk: done ne=[%lld,%lld]", (long long) output->ne[0], (long long) output->ne[1]);
+             return output;
+         }
+     };
+@@ -920,13 +927,29 @@ namespace MiniMaxH3 {
+             }
+             std::pair<int64_t, int64_t> target_audio_range{};
+             ggml_tensor* audio_embeds = nullptr;
++            LOG_INFO("H3 fwd: audio rows ready cond_audio=%zu audio_offset=%lld audio=%s",
++                     condition_audios.size(), (long long) audio_offset, audio == nullptr ? "none" : "set");
+             if (audio != nullptr) {
++                LOG_INFO("H3 fwd: audio pack begin ne=[%lld,%lld,%lld,%lld]",
++                         (long long) audio->ne[0], (long long) audio->ne[1],
++                         (long long) audio->ne[2], (long long) audio->ne[3]);
+                 audio              = pack_audio_rows(audio);
++                LOG_INFO("H3 fwd: audio pack ok ne=[%lld,%lld,%lld,%lld]",
++                         (long long) audio->ne[0], (long long) audio->ne[1],
++                         (long long) audio->ne[2], (long long) audio->ne[3]);
+                 target_audio_range = {audio_offset, audio_offset + audio->ne[1]};
+                 audio_rows         = audio_rows == nullptr ? audio : ggml_concat(ctx->ggml_ctx, audio_rows, audio, 1);
++                LOG_INFO("H3 fwd: audio patch proj begin rows=[%lld,%lld]",
++                         (long long) audio_rows->ne[0], (long long) audio_rows->ne[1]);
+                 audio_embeds       = std::dynamic_pointer_cast<Linear>(blocks["audio_patch_proj"])->forward(ctx, audio_rows);
++                LOG_INFO("H3 fwd: audio embeds ok ne=[%lld,%lld]",
++                         (long long) audio_embeds->ne[0], (long long) audio_embeds->ne[1]);
+             }
++            LOG_INFO("H3 fwd: refine context begin ne=[%lld,%lld]",
++                     (long long) context->ne[0], (long long) context->ne[1]);
+             context = refine_context(ctx, context);
++            LOG_INFO("H3 fwd: refine context ok ne=[%lld,%lld]",
++                     (long long) context->ne[0], (long long) context->ne[1]);
+ 
+             ggml_tensor* h = nullptr;
+             auto append    = [&](ggml_tensor* value) {
+@@ -958,7 +981,13 @@ namespace MiniMaxH3 {
+                                           target_video_range.first,
+                                           target_video_range.second));
+                 }
++                LOG_INFO("H3 fwd: appended kind=%d h=%s ne=[%lld,%lld]",
++                         int(sequence.kind),
++                         h == nullptr ? "none" : "set",
++                         h == nullptr ? (long long) 0 : (long long) h->ne[0],
++                         h == nullptr ? (long long) 0 : (long long) h->ne[1]);
+             }
++            LOG_INFO("H3 fwd: assembled h_tokens=%lld", h == nullptr ? (long long) 0 : (long long) h->ne[1]);
+             GGML_ASSERT(h != nullptr);
+ 
+             LOG_INFO("H3 fwd: sequence ok h_tokens=%lld", (long long) h->ne[1]);
+@@ -968,10 +997,14 @@ namespace MiniMaxH3 {
+                                         curve_indices,
+                                         curve_upper_indices,
+                                         curve_fractions);
++            LOG_INFO("H3 fwd: time emb ok ne=[%lld,%lld]", (long long) t_emb->ne[0], (long long) t_emb->ne[1]);
++            LOG_INFO("H3 fwd: rope begin");
+             auto pe    = build_rope(ctx, position_ids);
++            LOG_INFO("H3 fwd: rope ok pe=[%lld,%lld,%lld]",
++                     (long long) pe->ne[0], (long long) pe->ne[1], (long long) pe->ne[2]);
+             for (int64_t i = 0; i < config.num_layers; ++i) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
+-                if (i == 0 || i % 8 == 0 || i + 1 == config.num_layers) {
++                if (true) {
+                     LOG_INFO("H3 fwd: block %lld/%lld", (long long) i, (long long) config.num_layers);
+                 }
+                 h          = block->forward(ctx, h, t_emb, segments, pe);
