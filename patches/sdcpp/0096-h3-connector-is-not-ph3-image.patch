@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 2 Dec 2026 03:00:00 +0800
+Subject: [PATCH] h3: a connector does not make the model P-H3-Image
+
+With the projection loading at last, a video H3 carrying it was taken for
+P-H3-Image and refused: that pipeline demands the single-frame VAE. The
+tensor names cannot tell the two apart -- name_conversion rewrites
+embeddings_connectors.* to text_encoders.ph3_image_connector.* for both --
+so the rule that looked at them is gone. The 768-wide decoder projection
+still identifies P-H3-Image, and P-H3 fails loudly without its own VAE in
+any case, so nothing is lost.
+---
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index 85666b9..6e0b69d 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -589,15 +589,11 @@ SDVersion ModelLoader::get_sd_version() const {
+             if (decoder != tensor_storage_map.end() && decoder->second.ne[1] == 768) {
+                 return VERSION_P_H3_IMAGE;
+             }
+-            // A connector inside the diffusion model's own file says P-H3-Image.
+-            // One passed with --embeddings-connectors is also how a video H3
+-            // takes a smaller text encoder, so it says nothing about the version.
+-            for (const std::string prefix : {""}) {
+-                if (tensor_storage_map.count(prefix + "text_encoders.ph3_image_connector.proj.weight") ||
+-                    tensor_storage_map.count(prefix + "text_encoders.llm.text_connector.proj.weight")) {
+-                    return VERSION_P_H3_IMAGE;
+-                }
+-            }
++            // A connector says nothing about the version: a video H3 takes one with
++            // --embeddings-connectors too, and after the names are converted it is
++            // indistinguishable from the one P-H3-Image carries. The single-frame
++            // VAE above is what tells the image pipeline apart, and it is what P-H3
++            // refuses to run without anyway.
+             return VERSION_MINIMAX_H3;
+         }
+         if (name == "model.diffusion_model.y_embedder.layer_pool.weight" &&
