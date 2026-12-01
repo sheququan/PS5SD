@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 2 Dec 2026 01:10:00 +0800
+Subject: [PATCH] h3: log inside the DiT forward
+
+The video graph build now reports that it enters model.forward and never
+comes out. This adds the stages inside it: the video latent it is handed,
+the patch embed, the packed sequence, the block loop (every eighth block),
+the final layer and the two outputs.
+
+Reading the last line names the step: patch embed, a block index, the final
+layer, or nothing at all when the graph dies before the first block.
+---
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+index 2f5cb4f..1600db2 100644
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -860,6 +860,16 @@ namespace MiniMaxH3 {
+                                                       float sigma,
+                                                       float sigma_next) {
+             auto video_proj = std::dynamic_pointer_cast<Linear>(blocks["video_patch_proj"]);
++            LOG_INFO("H3 fwd: enter video=[%lld,%lld,%lld,%lld] audio=%s context=%lld cond_v=%zu cond_a=%zu layers=%lld",
++                     (long long) video->ne[0],
++                     (long long) video->ne[1],
++                     (long long) video->ne[2],
++                     (long long) video->ne[3],
++                     audio == nullptr ? "none" : "set",
++                     (long long) context->ne[1],
++                     condition_videos.size(),
++                     condition_audios.size(),
++                     (long long) config.num_layers);
+ 
+             std::vector<std::pair<int64_t, int64_t>> condition_video_ranges;
+             ggml_tensor* video_rows = nullptr;
+@@ -887,6 +897,9 @@ namespace MiniMaxH3 {
+             video_rows                                     = video_rows == nullptr ? target_video_rows
+                                                                                    : ggml_concat(ctx->ggml_ctx, video_rows, target_video_rows, 1);
+             auto video_embeds                              = video_proj->forward(ctx, video_rows);
++            LOG_INFO("H3 fwd: video patch embed ok rows=%lld embeds=%lld",
++                     (long long) video_rows->ne[1],
++                     (long long) video_embeds->ne[1]);
+ 
+             auto pack_audio_rows = [&](ggml_tensor* value) {
+                 value = ggml_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx, value, 2, 0, 1, 3));
+@@ -948,6 +961,7 @@ namespace MiniMaxH3 {
+             }
+             GGML_ASSERT(h != nullptr);
+ 
++            LOG_INFO("H3 fwd: sequence ok h_tokens=%lld", (long long) h->ne[1]);
+             auto t_emb = time_embedding(ctx,
+                                         timestep_features,
+                                         endpoint_features,
+@@ -957,14 +971,21 @@ namespace MiniMaxH3 {
+             auto pe    = build_rope(ctx, position_ids);
+             for (int64_t i = 0; i < config.num_layers; ++i) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
++                if (i == 0 || i % 8 == 0 || i + 1 == config.num_layers) {
++                    LOG_INFO("H3 fwd: block %lld/%lld", (long long) i, (long long) config.num_layers);
++                }
+                 h          = block->forward(ctx, h, t_emb, segments, pe);
+                 sd::ggml_graph_cut::mark_graph_cut(h,
+                                                    "minimax_h3.blocks." + std::to_string(i),
+                                                    "hidden_states");
+             }
+ 
++            LOG_INFO("H3 fwd: blocks done");
+             auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
+             auto output      = final_layer->forward(ctx, h, t_emb, video_segment, audio_segment, sigma, sigma_next);
++            LOG_INFO("H3 fwd: final layer ok video_out=%s audio_out=%s",
++                     output.first == nullptr ? "none" : "set",
++                     output.second == nullptr ? "none" : "set");
+             auto video_out   = DiT::unpatchify_3d(ctx,
+                                                   output.first,
+                                                   video->ne[2] / config.patch_t,
