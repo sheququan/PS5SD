@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 3 Dec 2026 01:10:00 +0800
+Subject: [PATCH] core: say which nodes measurement puts on the CPU
+
+The host heap still had 64 MB free when the reserve failed, so the request
+is the problem, not the heap. A decoder that falls back to the CPU for a few
+wide tensors would put their buffers on the host and explain that; counting
+nodes and bytes per backend says whether it does, and how wide they get.
+---
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index 36460bb..94b1651 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -227,6 +227,31 @@ namespace sd {
+         auto scheduler = make_scheduler(graph_size);
+         if (scheduler != nullptr) {
+             assign_nodes(scheduler, copy_graph);
++            {
++                // Which backend each node landed on, and how big the biggest one is. A
++                // decoder that silently falls back to the CPU for a few wide tensors
++                // would put their buffers on the host, which is what the reserve below
++                // then fails to find room for.
++                size_t cpu_bytes = 0, other_bytes = 0, cpu_max = 0, other_max = 0;
++                int    cpu_nodes = 0, other_nodes = 0;
++                for (int i = 0; i < ggml_graph_n_nodes(copy_graph); ++i) {
++                    ggml_tensor* node = ggml_graph_node(copy_graph, i);
++                    const size_t bytes = ggml_nbytes(node);
++                    auto device = ggml_backend_sched_get_tensor_backend(scheduler, node);
++                    if (device == nullptr || sd_backend_is_cpu(device)) {
++                        cpu_nodes++;
++                        cpu_bytes += bytes;
++                        cpu_max = std::max(cpu_max, bytes);
++                    } else {
++                        other_nodes++;
++                        other_bytes += bytes;
++                        other_max = std::max(other_max, bytes);
++                    }
++                }
++                LOG_INFO("measure: nodes on the CPU %d (%.2f MB, largest %.2f MB), elsewhere %d (%.2f MB, largest %.2f MB)",
++                         cpu_nodes, cpu_bytes / (1024.0 * 1024.0), cpu_max / (1024.0 * 1024.0), other_nodes,
++                         other_bytes / (1024.0 * 1024.0), other_max / (1024.0 * 1024.0));
++            }
+             std::vector<size_t> sizes(extra_backends_.size() + 2);
+             LOG_VERBOSE("measure: scheduler ready");
+             ggml_backend_sched_reserve_size(scheduler, copy_graph, sizes.data());
