@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 2 Dec 2026 14:30:00 +0800
+Subject: [h3] release the staged diffusion weights before the VAEs decode
+
+Every video came out silent: decoding the audio latent failed with the
+console's memory exhausted before the decoder built a single node, while the
+video decode right after it succeeded. Sampling leaves the diffusion weights'
+device copies staged, and on a model that only just fits there is no room
+left for anything else.
+
+The manager already knows how to drop those copies -- it does so when a
+segment is evicted under pressure -- and stages them again when a segment
+next asks. This calls it once between sampling and the VAE decodes.
+
+Nothing is unregistered, so the next generation finds its weights where it
+left them.
+---
+diff --git a/src/model_manager.h b/src/model_manager.h
+index f592a63..9fd4f8e 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -173,6 +173,12 @@ private:
+ public:
+     ~ModelManager() override;
+ 
++    // Drop the device-side copies of weights held for the segment just run. They
++    // are staged again when a segment next asks for them, so this is safe between
++    // two graphs: the video pipeline uses it to hand the device back the memory a
++    // VAE decode needs.
++    void release_staging() { release_compute_staging_blocks(true); }
++
+     const ModelLoader& loader() const { return model_loader_; }
+ 
+     bool set_loader(ModelLoader loader);
+diff --git a/src/pipeline/diffusion_engine.h b/src/pipeline/diffusion_engine.h
+index 990a8b6..d7f05c9 100644
+--- a/src/pipeline/diffusion_engine.h
++++ b/src/pipeline/diffusion_engine.h
+@@ -515,6 +515,10 @@ public:
+ 
+     sd::Tensor<float> decode_ltx_audio_latent(const sd::Tensor<float>& audio_latent);
+ 
++    // Release what sampling left staged on the device; the VAE decoders that run
++    // after it are small and need the room.
++    void release_weight_staging();
++
+     void set_flow_shift(float flow_shift = INFINITY);
+ 
+     bool is_flow_denoiser();
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 5666680..698fb3a 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -3090,6 +3090,12 @@ sd::Tensor<float> StableDiffusionGGML::un_normalize_ltx_video_latents(const sd::
+     return ltx_vae->un_normalize_latents(n_threads, x);
+ }
+ 
++void StableDiffusionGGML::release_weight_staging() {
++    if (model_manager) {
++        model_manager->release_staging();
++    }
++}
++
+ sd::Tensor<float> StableDiffusionGGML::decode_ltx_audio_latent(const sd::Tensor<float>& audio_latent) {
+     if (audio_vae_model == nullptr || audio_latent.empty()) {
+         return {};
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index 915dc54..bcfe4d6 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -2234,6 +2234,12 @@ namespace sd::pipeline {
+             }
+             int64_t audio_latent_decode_start = ggml_time_ms();
+ 
++            // Sampling leaves the diffusion weights staged on the device. The
++            // audio decoder builds a small graph of its own, and on the console
++            // there can be no room for it until those copies go; they are staged
++            // again when the next generation asks for them.
++            sd->release_weight_staging();
++
+             auto audio_latent = sd_version_is_minimax_h3(sd->version)
+                                     ? unpack_minimax_h3_audio_latent(final_latent,
+                                                                      latents.audio_length,
