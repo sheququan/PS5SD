@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 2 Dec 2026 18:30:00 +0800
+Subject: [PATCH] core: name the phase a bad_alloc killed, and size the request
+
+A graph that fails to get memory reports only "graph allocation failed",
+which says nothing about which allocation it was. The run now records the
+phase it reached -- measure, capacity check, workspace allocation, execution
+-- and the handler prints it with the node count. The measurement also logs
+how many bytes it asked for.
+
+For the audio VAE on the console this is the difference between knowing that
+13 MB could not be had and knowing which of four calls wanted it.
+---
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index 5ad241a..cef6691 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -30,6 +30,13 @@ namespace sd {
+         std::unordered_set<const ggml_tensor*> params_tensor_set_;
+         ggml_status last_compute_status_ = GGML_STATUS_FAILED;
+         Tensor<float> output_;
++        // Named as the run goes so a bad_alloc says which phase could not get memory.
++        const char* stage_ = "enter";
++
++    public:
++        const char* stage() const { return stage_; }
++
++    private:
+ 
+         using GraphCutPlan = ggml_graph_cut::Plan;
+         ggml_tensor* canonical_param_tensor(ggml_tensor* tensor);
+@@ -529,7 +536,17 @@ namespace sd {
+         bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params);
+         ComputeWorkspace::Measurement full_measurement;
+         if (!segmented) {
++            stage_ = "measure";
+             full_measurement = measure(graph);
++            {
++                size_t measured = 0;
++                for (const auto& buffer : full_measurement.buffers) {
++                    measured += buffer.bytes;
++                }
++                LOG_VERBOSE("%s measured %.2f MB in %zu buffer%s", task_.description.c_str(),
++                            measured / (1024.0 * 1024.0), full_measurement.buffers.size(),
++                            full_measurement.buffers.size() == 1 ? "" : "s");
++            }
+             if (full_measurement.buffers.empty()) {
+                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+                 return false;
+@@ -657,6 +674,7 @@ namespace sd {
+                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+                 return fail_segment("workspace preparation");
+             }
++            stage_ = "capacity check";
+             if (!ensure_capacity()) {
+                 return fail_segment("workspace capacity check");
+             }
+@@ -665,6 +683,7 @@ namespace sd {
+                 return fail_segment("output cache allocation");
+             }
+             new_cache_bytes = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
++            stage_ = "workspace allocation";
+             if (!session_.workspace_.allocate(segment_graph, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) {
+                     pin_multi_device_nodes(scheduler, current);
+                 })) {
+@@ -687,6 +706,7 @@ namespace sd {
+             }
+             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
+                       index + 1, plan.segments.size(), segment.group_name.c_str());
++            stage_ = "execution";
+             if (!execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); })) {
+                 return fail_segment("execution");
+             }
+@@ -967,7 +987,8 @@ namespace sd {
+             result = execution.run();
+         } catch (const std::bad_alloc&) {
+             result.status = GGML_STATUS_ALLOC_FAILED;
+-            LOG_ERROR("%s graph allocation failed", task.description.c_str());
++            LOG_ERROR("%s graph allocation failed at '%s' (%d nodes)", task.description.c_str(), execution.stage(),
++                      task.graph != nullptr ? ggml_graph_n_nodes(task.graph) : 0);
+         } catch (const std::exception& error) {
+             LOG_ERROR("%s graph execution failed on %s: %s", task.description.c_str(),
+                       ggml_backend_name(session.backend_), error.what());
