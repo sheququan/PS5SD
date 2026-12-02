@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 3 Dec 2026 03:10:00 +0800
+Subject: [PATCH] core: keep views where their data is
+
+The audio decoder is built out of reshapes: 4096 of them, plus 4588 views and
+513 permutes. They were left unpinned on purpose, so the scheduler placed
+them itself and put 9197 nodes -- 2.3 GB, the widest 56 MB -- on the CPU.
+Measuring that graph then asks the console for host buffers it does not have,
+the reserve throws, and the track is lost.
+
+A view runs nowhere and its buffer is its source's, so placing it where the
+source already lives costs nothing and keeps the split from inventing host
+tensors.
+---
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index ec3d7ae..cc5d2b7 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -185,8 +185,22 @@ namespace sd {
+                     }
+                 }
+             }
+-            if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+-                node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) {
++            if (node->op == GGML_OP_NONE) {
++                continue;
++            }
++            if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE ||
++                node->op == GGML_OP_TRANSPOSE) {
++                // A view runs nowhere and its buffer is its source's. Left unpinned the
++                // scheduler decides for itself, and on a decoder built out of reshapes
++                // it decided the CPU: 9197 nodes, 2.3 GB of host buffers it then asked
++                // the console to reserve. Following the source keeps them where the data
++                // already is.
++                if (node->view_src != nullptr) {
++                    auto source_backend = ggml_backend_sched_get_tensor_backend(sched, node->view_src);
++                    if (source_backend != nullptr) {
++                        ggml_backend_sched_set_tensor_backend(sched, node, source_backend);
++                    }
++                }
+                 continue;
+             }
+             if (!backend_can_allocate_op(current, node)) {
