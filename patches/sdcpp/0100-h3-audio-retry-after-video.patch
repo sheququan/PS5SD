@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 2 Dec 2026 19:45:00 +0800
+Subject: [PATCH] h3: try the audio decode again once the video is decoded
+
+On the console the audio decoder cannot measure its graph while the video
+decode's buffers are still resident: it throws bad_alloc, the run catches it
+and every file comes out silent, at any resolution and with either diffusion
+model. The video decode that follows succeeds with the same heap, so the room
+exists -- it just is not there yet when the audio asks.
+
+The audio is attempted before the video because it is the cheaper of the two
+and usually fine. When it is not, this tries once more after the video decode
+has freed what it held. Nothing else in the order changes.
+---
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index 915dc54..988622c 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -2274,6 +2274,29 @@ namespace sd::pipeline {
+             return false;
+         }
+         auto result = decode_video_outputs(sd, latent_upscale_enabled ? hires_request : request, final_latent, num_frames_out);
++
++        // The audio decoder needs a workspace of its own, and when the video
++        // buffers are still around there may be no room for it on the console --
++        // it fails to measure its graph and the video would be written silent.
++        // The video decode has just freed all of that: one more try, cheap next
++        // to the minutes already spent, and the only thing between a silent file
++        // and a track.
++        if (generated_audio == nullptr && sd->audio_vae_model != nullptr && latents.audio_length > 0 &&
++            (sd_version_is_ltxav(sd->version) || sd_version_is_minimax_h3(sd->version))) {
++            auto audio_latent = sd_version_is_minimax_h3(sd->version)
++                                    ? unpack_minimax_h3_audio_latent(final_latent, latents.audio_length, sd->get_latent_channel())
++                                    : unpack_ltxav_audio_latent(final_latent, latents.audio_length, sd->get_latent_channel());
++            if (!audio_latent.empty()) {
++                LOG_INFO("retrying the audio decode now that the video decode has run");
++                auto waveform = sd->decode_ltx_audio_latent(audio_latent);
++                if (!waveform.empty()) {
++                    generated_audio = waveform_to_sd_audio(sd, waveform);
++                    LOG_INFO("audio decoded on the second attempt");
++                } else {
++                    LOG_WARN("audio latent decode failed again; the video stays silent");
++                }
++            }
++        }
+         LOG_DEBUG("decode_video_outputs returned %s", result == nullptr ? "nullptr (failed)" : "frames");
+         if (result == nullptr) {
+             free_sd_audio(generated_audio);
