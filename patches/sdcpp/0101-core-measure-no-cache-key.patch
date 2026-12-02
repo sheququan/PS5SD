@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 2 Dec 2026 20:50:00 +0800
+Subject: [PATCH] core: measure without the cache key
+
+Measuring a graph duplicates every tensor into a fresh context; the cache
+key on top of that reserves sizeof(ggml_tensor) per tensor again. For the
+audio VAE's 24923 nodes that is another twenty-odd megabytes, and it is the
+allocation that fails on the console -- the decode never runs and the video
+is written silent.
+
+Measuring afresh costs a few milliseconds and removes that reservation.
+---
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index 98972b3..733ad63 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -397,7 +397,11 @@ namespace sd {
+         auto assign_nodes = [&](ggml_backend_sched_t scheduler, ggml_cgraph* copy) {
+             pin_multi_device_nodes(scheduler, copy, graph);
+         };
+-        return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device());
++        // Measuring a graph duplicates every tensor into a fresh context, and the
++        // optional cache key on top of that reserves a few hundred bytes per tensor
++        // again. On the console that second reservation is what a 25k node decoder
++        // cannot get; measuring afresh costs a few milliseconds and nothing else.
++        return session_.workspace_.measure(graph, external_backend, assign_nodes, false);
+     }
+ 
+     std::vector<DeviceMemoryRequest> GraphExecution::memory_requests(
