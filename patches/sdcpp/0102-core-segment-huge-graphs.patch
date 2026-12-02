@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 2 Dec 2026 21:35:00 +0800
+Subject: [PATCH] core: cut a graph too large to measure in one piece
+
+Measuring duplicates every tensor into a host context sized by the node count.
+The audio VAE's decoder builds 24923 nodes, which asks for tens of megabytes in
+one allocation; the console refuses it, the decode never runs, and H3 writes the
+video silent. The video VAE never hit this: its graph is cut into 37 segments and
+each is measured on its own.
+
+The cut only happened when the weights themselves did not fit. A graph this size
+is now segmented regardless, over the plan that already exists. When the plan has
+no cuts it says so instead of silently measuring the whole thing.
+---
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index ec3d7ae..beb1702 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -536,7 +536,20 @@ namespace sd {
+                                   manager != nullptr && manager->segmented_compute_enabled() &&
+                                   cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
+         // An empty workspace request is a lower bound on the full graph's memory demand.
+-        bool segmented = can_segment && (task_.force_segmented || !fits(memory_requests({{session_.backend_, 0}}, 0), params));
++        // Measuring a graph duplicates every tensor into a host context sized by the
++        // node count. A decoder with 25k nodes asks for tens of megabytes at once and
++        // the console refuses; cut into segments each measurement stays small, which
++        // is how the video VAE has always run. Whether its weights fit is beside the point.
++        const int graph_nodes = ggml_graph_n_nodes(graph);
++        const bool huge_graph = graph_nodes > 8192;
++        if (huge_graph) {
++            LOG_VERBOSE("%s: %d nodes, plan cuts %d in %zu segment%s, segmentable %d",
++                        task_.description.c_str(), graph_nodes, cached_plan.has_cuts ? 1 : 0,
++                        cached_plan.segments.size(), cached_plan.segments.size() == 1 ? "" : "s",
++                        can_segment ? 1 : 0);
++        }
++        bool segmented = can_segment && (task_.force_segmented || huge_graph ||
++                                         !fits(memory_requests({{session_.backend_, 0}}, 0), params));
+         ComputeWorkspace::Measurement full_measurement;
+         if (!segmented) {
+             stage_ = "measure";
