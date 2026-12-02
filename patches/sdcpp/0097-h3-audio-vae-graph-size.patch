@@ -1,50 +1,54 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ps5sd <ps5sd@localhost>
-Date: Wed, 2 Dec 2026 14:15:00 +0800
-Subject: [PATCH] h3: size the audio VAE graph to fit the console
+Date: Wed, 2 Dec 2026 15:10:00 +0800
+Subject: [PATCH] h3: size the audio VAE graph to what the host heap can give
 
-Decoding the audio latent failed on the console with the internal memory
-exhausted before a single tensor was built, so every video came out silent:
+Decoding the audio latent failed on the console before a single node was
+built -- a bad_alloc, with the platform reporting its internal memory running
+out -- so every video came out silent. The context asked for 655360 nodes,
+over 200 MB of arena. 65536 and 131072 were still refused; 20480 allocated
+but died in the decoder.
 
-  [ScePthread/System] Internal Memory is running out.
-  minimax_h3_audio_vae graph allocation failed
-
-The decode asked for a 655360 node context; at roughly 400 bytes a node that
-is over 200 MB of arena. The video VAE sizes the same context at 20480 and
-works, so this asks for 65536 -- a tenth of the original, still three times
-what the video decoder gets.
+32768 -- a twentieth of the original -- is the one to measure. Both graphs
+also report how many nodes they actually built, so the next run says whether
+the size is the limit at all.
 ---
 diff --git a/src/model/vae/minimax_h3_audio_vae.hpp b/src/model/vae/minimax_h3_audio_vae.hpp
-index d5eb0d0..43cfba6 100644
+index d5eb0d0..0fcd3f6 100644
 --- a/src/model/vae/minimax_h3_audio_vae.hpp
 +++ b/src/model/vae/minimax_h3_audio_vae.hpp
-@@ -10,6 +10,11 @@
+@@ -10,6 +10,10 @@
  
  namespace MiniMaxH3 {
  
 +// The audio decoder walks a few thousand nodes. This context used to be sized for
-+// 655360 of them -- over 200 MB of arena, which the console cannot allocate, so
-+// the decode never ran and the video was silent.
-+constexpr size_t kAudioVaeGraphSize = 65536;
++// 655360 of them, over 200 MB of arena that the console's host heap cannot give.
++constexpr size_t kAudioVaeGraphSize = 32768;
 +
      struct AudioSnake1D : public UnaryBlock {
          int64_t channels;
  
-@@ -463,7 +468,7 @@ namespace MiniMaxH3 {
+@@ -463,8 +467,10 @@ namespace MiniMaxH3 {
                  auto input      = make_input(waveform);
                  auto runner_ctx = get_context();
                  auto latent     = model.encode(&runner_ctx, input);
 -                auto graph      = new_graph_custom(655360);
 +                auto graph      = new_graph_custom(kAudioVaeGraphSize);
                  ggml_build_forward_expand(graph, latent);
++                LOG_INFO("MiniMax-H3 audio VAE encode graph: %d nodes of %zu",
++                         ggml_graph_n_nodes(graph), kAudioVaeGraphSize);
                  return graph;
              };
-@@ -483,7 +488,7 @@ namespace MiniMaxH3 {
+             auto result = restore_trailing_singleton_dims(
+@@ -483,8 +489,10 @@ namespace MiniMaxH3 {
                  auto latent     = make_input(latent_tensor);
                  auto runner_ctx = get_context();
                  auto waveform   = model.decode(&runner_ctx, latent);
 -                auto graph      = new_graph_custom(655360);
 +                auto graph      = new_graph_custom(kAudioVaeGraphSize);
                  ggml_build_forward_expand(graph, waveform);
++                LOG_INFO("MiniMax-H3 audio VAE decode graph: %d nodes of %zu",
++                         ggml_graph_n_nodes(graph), kAudioVaeGraphSize);
                  return graph;
              };
+             auto result = restore_trailing_singleton_dims(
