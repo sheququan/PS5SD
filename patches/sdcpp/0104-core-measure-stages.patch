@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 2 Dec 2026 23:55:00 +0800
+Subject: [PATCH] core: say where the measurement runs out of host memory
+
+A bad_alloc inside measure() reports only "graph allocation failed", so the
+size of the request and the step that made it are guesses. This logs the
+tensor count and the context size before allocating, then each step: the
+context, the copies, the graph, the scheduler and the reservation.
+
+Also reserve the copies map up front, which is the one container in here
+that grows to the tensor count.
+---
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index cf9d04c..36460bb 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -159,17 +159,27 @@ namespace sd {
+             }
+         }
+         const size_t graph_size = tensors.size() + 8;
+-        auto context            = ggml_init({tensors.size() * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true});
++        const size_t host_need  = tensors.size() * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
++        // Step by step, because a bad_alloc in here says only "allocation failed" and
++        // the console's host heap is small enough that the difference between these
++        // steps decides whether a decode runs at all.
++        LOG_VERBOSE("measure: %zu tensors, %d nodes, host context %.2f MB",
++                    tensors.size(), ggml_graph_n_nodes(graph), host_need / (1024.0 * 1024.0));
++        auto context = ggml_init({host_need, nullptr, true});
+         if (context == nullptr) {
++            LOG_WARN("measure: ggml_init refused %.2f MB", host_need / (1024.0 * 1024.0));
+             return {};
+         }
++        LOG_VERBOSE("measure: context ok");
+         std::unordered_map<const ggml_tensor*, ggml_tensor*> copies;
+         std::map<std::pair<ggml_backend_t, const void*>, ggml_backend_buffer_t> external_buffers;
++        copies.reserve(tensors.size());
+         for (auto tensor : tensors) {
+             auto copy      = ggml_dup_tensor(context, tensor);
+             *copy          = *tensor;
+             copies[tensor] = copy;
+         }
++        LOG_VERBOSE("measure: copies ok");
+         for (const auto& entry : copies) {
+             auto source    = entry.first;
+             auto copy      = entry.second;
+@@ -212,12 +222,15 @@ namespace sd {
+             return found == mapped.end() ? nullptr : found->second;
+         };
+         GGML_ASSERT(ggml_graph_cpy_mapped(graph, copy_graph, map_tensor, &copies));
++        LOG_VERBOSE("measure: graph copied");
+         Measurement result;
+         auto scheduler = make_scheduler(graph_size);
+         if (scheduler != nullptr) {
+             assign_nodes(scheduler, copy_graph);
+             std::vector<size_t> sizes(extra_backends_.size() + 2);
++            LOG_VERBOSE("measure: scheduler ready");
+             ggml_backend_sched_reserve_size(scheduler, copy_graph, sizes.data());
++            LOG_VERBOSE("measure: reserved %.2f MB on the compute backend", sizes[0] / (1024.0 * 1024.0));
+             result.buffers.push_back({backend_, sizes[0]});
+             for (size_t i = 0; i < extra_backends_.size(); ++i) {
+                 result.buffers.push_back({extra_backends_[i], sizes[i + 1]});
