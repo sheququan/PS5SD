@@ -13,7 +13,7 @@ For the audio VAE on the console this is the difference between knowing that
 13 MB could not be had and knowing which of four calls wanted it.
 ---
 diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
-index 5ad241a..76907e2 100644
+index 98972b3..ec3d7ae 100644
 --- a/src/core/execution_engine.cpp
 +++ b/src/core/execution_engine.cpp
 @@ -30,6 +30,13 @@ namespace sd {
@@ -27,11 +27,11 @@ index 5ad241a..76907e2 100644
 +        const char* stage() const { return stage_; }
 +
 +    private:
+         bool retry_segmented_ = false;  // PS5SD: see ComputeResult::retry_segmented
  
          using GraphCutPlan = ggml_graph_cut::Plan;
-         ggml_tensor* canonical_param_tensor(ggml_tensor* tensor);
-@@ -529,7 +536,17 @@ namespace sd {
-         bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params);
+@@ -532,7 +539,17 @@ namespace sd {
+         bool segmented = can_segment && (task_.force_segmented || !fits(memory_requests({{session_.backend_, 0}}, 0), params));
          ComputeWorkspace::Measurement full_measurement;
          if (!segmented) {
 +            stage_ = "measure";
@@ -48,15 +48,15 @@ index 5ad241a..76907e2 100644
              if (full_measurement.buffers.empty()) {
                  last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                  return false;
-@@ -657,6 +674,7 @@ namespace sd {
+@@ -665,6 +682,7 @@ namespace sd {
                  last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
-                 return fail_segment("workspace preparation");
+                 return fail_before_run("workspace preparation");
              }
 +            stage_ = "capacity check";
              if (!ensure_capacity()) {
-                 return fail_segment("workspace capacity check");
+                 return fail_before_run("workspace capacity check");
              }
-@@ -665,6 +683,7 @@ namespace sd {
+@@ -673,6 +691,7 @@ namespace sd {
                  return fail_segment("output cache allocation");
              }
              new_cache_bytes = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
@@ -64,7 +64,7 @@ index 5ad241a..76907e2 100644
              if (!session_.workspace_.allocate(segment_graph, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) {
                      pin_multi_device_nodes(scheduler, current);
                  })) {
-@@ -687,6 +706,7 @@ namespace sd {
+@@ -695,6 +714,7 @@ namespace sd {
              }
              LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
                        index + 1, plan.segments.size(), segment.group_name.c_str());
@@ -72,7 +72,7 @@ index 5ad241a..76907e2 100644
              if (!execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); })) {
                  return fail_segment("execution");
              }
-@@ -962,12 +982,13 @@ namespace sd {
+@@ -970,12 +990,13 @@ namespace sd {
          }
          session.executing_ = true;
          ComputeResult result;
