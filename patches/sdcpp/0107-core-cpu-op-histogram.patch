@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 3 Dec 2026 01:55:00 +0800
+Subject: [PATCH] core: name the ops measurement leaves on the CPU
+
+9197 of the audio decoder's 24923 nodes land on the CPU, 2.3 GB of tensors
+with a 56 MB widest one, while the host has 64 MB free to reserve from. The
+op histogram says which ones: either a shape the Vulkan backend declines, or
+a fallback that spreads from a few such nodes.
+---
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index 324c273..ee068c7 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <string>
+ #include <exception>
+ #include <map>
+ #include <unordered_map>
+@@ -252,6 +253,28 @@ namespace sd {
+                 LOG_INFO("measure: nodes on the CPU %d (%.2f MB, largest %.2f MB), elsewhere %d (%.2f MB, largest %.2f MB)",
+                          cpu_nodes, cpu_bytes / (1024.0 * 1024.0), cpu_max / (1024.0 * 1024.0), other_nodes,
+                          other_bytes / (1024.0 * 1024.0), other_max / (1024.0 * 1024.0));
++                if (cpu_nodes > 0) {
++                    // Which ops the CPU ended up with. A few shapes the Vulkan backend
++                    // cannot take put their whole output on the host, and the widest of
++                    // them is what the reserve then has to find room for.
++                    std::map<std::string, std::pair<int, size_t>> by_op;
++                    for (int i = 0; i < ggml_graph_n_nodes(copy_graph); ++i) {
++                        ggml_tensor* node = ggml_graph_node(copy_graph, i);
++                        auto device       = ggml_backend_sched_get_tensor_backend(scheduler, node);
++                        if (device != nullptr && !sd_backend_is_cpu(device)) {
++                            continue;
++                        }
++                        auto& entry = by_op[ggml_op_name(node->op)];
++                        entry.first++;
++                        entry.second += ggml_nbytes(node);
++                    }
++                    std::vector<std::pair<std::string, std::pair<int, size_t>>> ops(by_op.begin(), by_op.end());
++                    std::sort(ops.begin(), ops.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
++                    for (size_t i = 0; i < ops.size() && i < 6; ++i) {
++                        LOG_INFO("measure:   cpu op %-24s %6d nodes %8.2f MB", ops[i].first.c_str(), ops[i].second.first,
++                                 ops[i].second.second / (1024.0 * 1024.0));
++                    }
++                }
+             }
+             std::vector<size_t> sizes(extra_backends_.size() + 2);
+             LOG_VERBOSE("measure: scheduler ready");
