@@ -13,7 +13,7 @@ For the audio VAE on the console this is the difference between knowing that
 13 MB could not be had and knowing which of four calls wanted it.
 ---
 diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
-index 5ad241a..cef6691 100644
+index 5ad241a..76907e2 100644
 --- a/src/core/execution_engine.cpp
 +++ b/src/core/execution_engine.cpp
 @@ -30,6 +30,13 @@ namespace sd {
@@ -72,7 +72,13 @@ index 5ad241a..cef6691 100644
              if (!execute_segment(segment_graph, n_threads, [&]() { weights.submit_next(); })) {
                  return fail_segment("execution");
              }
-@@ -967,7 +987,8 @@ namespace sd {
+@@ -962,12 +982,13 @@ namespace sd {
+         }
+         session.executing_ = true;
+         ComputeResult result;
++        GraphExecution execution(*this, session, task);
+         try {
+-            GraphExecution execution(*this, session, task);
              result = execution.run();
          } catch (const std::bad_alloc&) {
              result.status = GGML_STATUS_ALLOC_FAILED;
