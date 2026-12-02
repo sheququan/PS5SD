@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Wed, 3 Dec 2026 00:55:00 +0800
+Subject: [PATCH] core: measure the host heap instead of guessing at it
+
+The reserve that follows "scheduler ready" throws bad_alloc without saying
+what it wanted. Probing the allocator for the largest block it will still
+give out costs nothing and turns "allocation failed" into a number: if the
+largest free block is a few megabytes, nothing the reserve does can fit and
+the heap is the story; if it is tens of megabytes, the request itself is.
+---
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index 36460bb..2e04490 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -1,6 +1,7 @@
+ #include "core/compute_workspace.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <exception>
+ #include <map>
+ #include <unordered_map>
+@@ -229,6 +230,23 @@ namespace sd {
+             assign_nodes(scheduler, copy_graph);
+             std::vector<size_t> sizes(extra_backends_.size() + 2);
+             LOG_VERBOSE("measure: scheduler ready");
++            {
++                // How much contiguous host memory is there right now? The reserve below
++                // throws bad_alloc without saying what for, so measure the heap instead
++                // of guessing: the largest probe that succeeds is the largest block the
++                // allocator can still hand out.
++                size_t largest = 0;
++                for (size_t mb : {64u, 32u, 16u, 8u, 4u, 2u, 1u}) {
++                    void* probe = std::malloc(mb * 1024u * 1024u);
++                    if (probe != nullptr) {
++                        largest = mb;
++                        std::free(probe);
++                        break;
++                    }
++                }
++                LOG_INFO("measure: largest free host block %zu MB (%zu tensors, %d nodes)",
++                         largest, tensors.size(), ggml_graph_n_nodes(graph));
++            }
+             ggml_backend_sched_reserve_size(scheduler, copy_graph, sizes.data());
+             LOG_VERBOSE("measure: reserved %.2f MB on the compute backend", sizes[0] / (1024.0 * 1024.0));
+             result.buffers.push_back({backend_, sizes[0]});
