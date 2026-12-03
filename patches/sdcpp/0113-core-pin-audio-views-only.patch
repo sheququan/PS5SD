@@ -1,22 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ps5sd <ps5sd@localhost>
-Date: Fri, 4 Dec 2026 00:40:00 +0800
-Subject: [PATCH] core: pin the audio decoder's views, and only its own
+Date: Fri, 4 Dec 2026 04:40:00 +0800
+Subject: [PATCH] core: pin the audio decoder's views and say which graph it is
 
 The audio decoder is 12464 nodes of which most are reshapes and views. Left
-unpinned the scheduler put them on the CPU, and measuring 2.3 GB of host
-buffers is what the console refuses: the decode returns nothing and every
-video is written silent. Following view_src to the tensor that owns the
-storage cleared the CPU side entirely.
+unpinned the scheduler puts them on the CPU, measuring that asks for host
+buffers the console does not have, and the decode returns nothing.
 
-It is done for this graph only. Applied to every graph the same pinning takes
-the diffusion model down during sampling -- tried, and it cost a day.
+The gate looks for "audio" in the task description and logs what it saw, so
+the next run either pins the graph or says why it did not.
 ---
 diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
-index beb1702..d8b78b2 100644
+index beb1702..99bb277 100644
 --- a/src/core/execution_engine.cpp
 +++ b/src/core/execution_engine.cpp
-@@ -185,8 +185,28 @@ namespace sd {
+@@ -185,8 +185,24 @@ namespace sd {
                      }
                  }
              }
@@ -27,15 +25,11 @@ index beb1702..d8b78b2 100644
 +            }
 +            if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE ||
 +                node->op == GGML_OP_TRANSPOSE) {
-+                // The audio decoder is 12464 nodes of which most are reshapes and views.
-+                // Left to the scheduler they land on the CPU, and measuring that asks for
-+                // more host buffers than the console has, so the decode returns nothing
-+                // and every video is written silent. Pinning them to the tensor that owns
-+                // the storage cleared the CPU side entirely (2.3 GB -> 0).
-+                //
-+                // Only for that graph: the same pinning on the diffusion model kills the
-+                // sampler, which is why this is not done for every graph.
-+                if (task_.description.find("audio_vae") != std::string::npos && node->view_src != nullptr) {
++                const bool audio_graph = task_.description.find("audio") != std::string::npos;
++                if (i == 0) {
++                    LOG_INFO("pinning: graph '%s', audio=%d", task_.description.c_str(), audio_graph ? 1 : 0);
++                }
++                if (audio_graph && node->view_src != nullptr) {
 +                    ggml_tensor* source = node->view_src;
 +                    while (source->view_src != nullptr) {
 +                        source = source->view_src;
