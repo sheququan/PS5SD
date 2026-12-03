@@ -1,22 +1,35 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ps5sd <ps5sd@localhost>
-Date: Thu, 3 Dec 2026 11:45:00 +0800
-Subject: [PATCH] h3: decode the audio per stream, and say how much device is left
+Date: Thu, 3 Dec 2026 14:25:00 +0800
+Subject: [PATCH] h3: decode the audio per stream, and always say how far it gets
 
-The decoder now reaches execution and dies before the first stage line prints,
-so nothing in the stage split has been reached. Two changes:
+The decoder reaches execution and dies before the stage split prints anything.
+Three changes, all of them to make the failure say where it is:
 
-The stereo pair is decoded as two graphs instead of one. Each is half the size,
-and the log names the stream that fails.
+The stereo pair is decoded as two graphs instead of one, so a failure names the
+stream and each graph is half the size.
 
-Compute logs the device's free and total memory before it builds the graph. A
-decoder that aborts with no message looks the same whether the device ran out
-or the allocator refused; this is the number that tells them apart.
+Compute reports the device's free memory before and after the runner starts,
+whether the graph was built and with how many nodes, and -- when no backend is
+bound yet -- says that too instead of staying silent, which is what made the
+audio VAE look like it never entered compute.
+
+The graph context is 65536 nodes: at 32768 a graph that outgrew it would run
+off the end and, with assertions off, take the process with it.
 ---
 diff --git a/src/model/vae/minimax_h3_audio_vae.hpp b/src/model/vae/minimax_h3_audio_vae.hpp
-index c832ecc..5524b7e 100644
+index c832ecc..f3885da 100644
 --- a/src/model/vae/minimax_h3_audio_vae.hpp
 +++ b/src/model/vae/minimax_h3_audio_vae.hpp
+@@ -12,7 +12,7 @@ namespace MiniMaxH3 {
+ 
+ // The audio decoder walks a few thousand nodes. This context used to be sized for
+ // 655360 of them, over 200 MB of arena that the console's host heap cannot give.
+-constexpr size_t kAudioVaeGraphSize = 32768;
++constexpr size_t kAudioVaeGraphSize = 65536;
+ 
+     struct AudioSnake1D : public UnaryBlock {
+         int64_t channels;
 @@ -393,6 +393,43 @@ constexpr size_t kAudioVaeGraphSize = 32768;
              return ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, z, 0, 2, 1, 3));
          }
@@ -113,9 +126,9 @@ index c832ecc..5524b7e 100644
 +                }
 +                ggml_tensor* joined = parts[0];
 +                for (size_t i = 1; i < parts.size(); ++i) {
-+                    joined = ggml_concat(runner_ctx->ggml_ctx, joined, parts[i], 2);
++                    joined = ggml_concat(runner_ctx.ggml_ctx, joined, parts[i], 2);
 +                }
-+                auto out   = ggml_reshape_4d(runner_ctx->ggml_ctx, joined, joined->ne[0],
++                auto out   = ggml_reshape_4d(runner_ctx.ggml_ctx, joined, joined->ne[0],
 +                                             (int64_t) waves.size(), 1, 1);
 +                auto graph = new_graph_custom(kAudioVaeGraphSize);
 +                ggml_build_forward_expand(graph, out);
@@ -128,22 +141,45 @@ index c832ecc..5524b7e 100644
              LOG_INFO("MiniMax-H3 audio VAE decode completed, taking %.2fs",
                       (t1 - t0) / 1000.f);
 diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
-index 695578b..4f65ef7 100644
+index 695578b..6e035b8 100644
 --- a/src/core/ggml_runner.cpp
 +++ b/src/core/ggml_runner.cpp
-@@ -274,6 +274,15 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+@@ -270,10 +270,27 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+         LOG_ERROR("%s does not support reentrant graph execution", get_desc().c_str());
+         return std::nullopt;
+     }
++    // A runner that dies here says nothing at all, so every step reports what the
++    // device has left and how far the graph got: "no room", "the allocator refused"
++    // and "the graph builder walked off the end" all used to look the same.
++    auto log_device = [&](const char* when) {
++        // Always print: a runner whose backend is not bound yet used to skip this
++        // line entirely, which made its crash look like it never entered compute.
++        if (runtime_backend == nullptr) {
++            LOG_INFO("%s: no backend bound %s", get_desc().c_str(), when);
++            return;
++        }
++        size_t dev_free = 0, dev_total = 0;
++        ggml_backend_dev_memory(ggml_backend_get_device(runtime_backend), &dev_free, &dev_total);
++        LOG_INFO("%s: device free %.1f of %.1f MB %s", get_desc().c_str(),
++                 dev_free / (1024.0 * 1024.0), dev_total / (1024.0 * 1024.0), when);
++    };
++    log_device("before start");
+     if (!runner_start()) {
          runner_end();
          return std::nullopt;
      }
-+    if (runtime_backend != nullptr) {
-+        // What the device has left right before this graph is built and allocated.
-+        // A decoder that dies here says nothing, and free video memory is the one
-+        // number that separates "no room" from "the allocator refused".
-+        size_t dev_free = 0, dev_total = 0;
-+        ggml_backend_dev_memory(ggml_backend_get_device(runtime_backend), &dev_free, &dev_total);
-+        LOG_INFO("%s: device free %.1f of %.1f MB before the graph", get_desc().c_str(),
-+                 dev_free / (1024.0 * 1024.0), dev_total / (1024.0 * 1024.0));
-+    }
++    log_device("after start");
      struct RunnerEndGuard {
          GGMLRunner& runner;
          bool enabled;
+@@ -300,8 +317,10 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+     try {
+         ggml_cgraph* graph = nullptr;
+         if (!prepare_compute_graph(get_graph, &graph)) {
++            LOG_WARN("%s: prepare_compute_graph returned nothing", get_desc().c_str());
+             return std::nullopt;
+         }
++        LOG_INFO("%s: graph built with %d nodes", get_desc().c_str(), ggml_graph_n_nodes(graph));
+         params_tensor_set_dirty_ = true;
+         rebuild_params_tensor_set();
+         sd::ComputeTask task;
