@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Thu, 3 Dec 2026 23:30:00 +0800
+Subject: [PATCH] h3: bracket the audio VAE call
+
+Nothing in the audio runner's compute prints, yet its weights are staged, so
+either the call never reaches it or it dies on the way in. Log on both sides
+of the call and on both sides of decode() and the answer stops being a guess.
+---
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index 915dc54..d1ada58 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -2247,7 +2247,10 @@ namespace sd::pipeline {
+                             (int)audio_latent.shape()[1],
+                             (int)audio_latent.shape()[2],
+                             (int)audio_latent.shape()[3]);
++                LOG_INFO("audio decode: calling the audio VAE with %lld values",
++                         (long long) audio_latent.numel());
+                 auto waveform = sd->decode_ltx_audio_latent(audio_latent);
++                LOG_INFO("audio decode: the audio VAE returned %lld values", (long long) waveform.numel());
+                 if (!waveform.empty()) {
+                     generated_audio = waveform_to_sd_audio(sd, waveform);
+                 } else {
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 698fb3a..c5d489f 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -3101,7 +3101,9 @@ sd::Tensor<float> StableDiffusionGGML::decode_ltx_audio_latent(const sd::Tensor<
+         return {};
+     }
+     generation_progress.report("audio_decode");
++    LOG_INFO("audio VAE: entering decode with %lld values", (long long) audio_latent.numel());
+     auto waveform = audio_vae_model->decode(n_threads, audio_latent);
++    LOG_INFO("audio VAE: decode returned %lld values", (long long) waveform.numel());
+     return waveform;
+ }
+ 
