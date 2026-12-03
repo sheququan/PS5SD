@@ -13,7 +13,7 @@ smallest first, logging each. If a stage kills the process, the last line says
 which; if all of them pass, the difference is in the full run alone.
 ---
 diff --git a/src/model/vae/minimax_h3_audio_vae.hpp b/src/model/vae/minimax_h3_audio_vae.hpp
-index 0fcd3f6..5800078 100644
+index 0fcd3f6..c832ecc 100644
 --- a/src/model/vae/minimax_h3_audio_vae.hpp
 +++ b/src/model/vae/minimax_h3_audio_vae.hpp
 @@ -312,9 +312,14 @@ constexpr size_t kAudioVaeGraphSize = 32768;
@@ -60,7 +60,7 @@ index 0fcd3f6..5800078 100644
                  waveform             = waveform == nullptr
                                             ? stream_waveform
                                             : ggml_concat(ctx->ggml_ctx, waveform, stream_waveform, 2);
-@@ -484,20 +492,27 @@ constexpr size_t kAudioVaeGraphSize = 32768;
+@@ -484,20 +492,28 @@ constexpr size_t kAudioVaeGraphSize = 32768;
  
          sd::Tensor<float> decode(int n_threads,
                                   const sd::Tensor<float>& latent_tensor) override {
@@ -95,7 +95,8 @@ index 0fcd3f6..5800078 100644
 +            // it stage by stage and the last line printed names the stage that does.
 +            for (int upto = 0; upto < BigVGAN::num_upsamples; ++upto) {
 +                auto partial = run(upto);
-+                LOG_INFO("audio decode: through upsample %d ok (%zu values)", upto, partial.numel());
++                LOG_INFO("audio decode: through upsample %d ok (%zu values)", upto,
++                         partial ? partial->numel() : size_t(0));
 +            }
 +            auto result = restore_trailing_singleton_dims(run(-1), 4);
              int64_t t1 = ggml_time_ms();
