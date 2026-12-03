@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Thu, 3 Dec 2026 11:45:00 +0800
+Subject: [PATCH] h3: decode the audio per stream, and say how much device is left
+
+The decoder now reaches execution and dies before the first stage line prints,
+so nothing in the stage split has been reached. Two changes:
+
+The stereo pair is decoded as two graphs instead of one. Each is half the size,
+and the log names the stream that fails.
+
+Compute logs the device's free and total memory before it builds the graph. A
+decoder that aborts with no message looks the same whether the device ran out
+or the allocator refused; this is the number that tells them apart.
+---
+diff --git a/src/model/vae/minimax_h3_audio_vae.hpp b/src/model/vae/minimax_h3_audio_vae.hpp
+index c832ecc..5524b7e 100644
+--- a/src/model/vae/minimax_h3_audio_vae.hpp
++++ b/src/model/vae/minimax_h3_audio_vae.hpp
+@@ -393,6 +393,43 @@ constexpr size_t kAudioVaeGraphSize = 32768;
+             return ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, z, 0, 2, 1, 3));
+         }
+ 
++        // One stream of the stereo pair, from latent to waveform. The decoder used to
++        // run both streams in a single graph; splitting them halves what the device
++        // has to find room for at once, and a failure names the stream.
++        ggml_tensor* decode_stream(GGMLRunnerContext* ctx, ggml_tensor* latent, int64_t stream, int upto = -1) {
++            GGML_ASSERT(latent->ne[1] == 2 && latent->ne[2] == kLatentChannels);
++            latent = ggml_cont(ctx->ggml_ctx,
++                               ggml_permute(ctx->ggml_ctx, latent, 0, 2, 1, 3));
++
++            auto mean = ggml_reshape_4d(ctx->ggml_ctx,
++                                        params["latents_mean"],
++                                        1,
++                                        kLatentChannels,
++                                        1,
++                                        1);
++            auto std  = ggml_reshape_4d(ctx->ggml_ctx,
++                                        params["latents_std"],
++                                        1,
++                                        kLatentChannels,
++                                        1,
++                                        1);
++            latent    = ggml_add(ctx->ggml_ctx,
++                                 ggml_mul(ctx->ggml_ctx, latent, std),
++                                 mean);
++
++            auto dec_in  = std::dynamic_pointer_cast<LTXV::Conv1D>(blocks["dec_in_proj"]);
++            auto decoder = std::dynamic_pointer_cast<BigVGAN>(blocks["decoder"]);
++            int64_t streams = latent->ne[2] * latent->ne[3];
++            GGML_ASSERT(stream >= 0 && stream < streams);
++            latent = ggml_reshape_3d(ctx->ggml_ctx,
++                                     latent,
++                                     latent->ne[0],
++                                     latent->ne[1],
++                                     streams);
++            auto stream_latent = ggml_ext_slice(ctx, latent, 2, stream, stream + 1);
++            return decoder->forward(ctx, dec_in->forward(ctx, stream_latent), upto);
++        }
++
+         ggml_tensor* decode(GGMLRunnerContext* ctx, ggml_tensor* latent, int upto = -1) {
+             GGML_ASSERT(latent->ne[1] == 2 && latent->ne[2] == kLatentChannels);
+             latent = ggml_cont(ctx->ggml_ctx,
+@@ -492,28 +529,50 @@ constexpr size_t kAudioVaeGraphSize = 32768;
+ 
+         sd::Tensor<float> decode(int n_threads,
+                                  const sd::Tensor<float>& latent_tensor) override {
+-            int64_t t0 = ggml_time_ms();
+-            auto run   = [&](int upto) {
++            int64_t t0            = ggml_time_ms();
++            const int64_t streams = latent_tensor.shape()[1];
++            std::vector<sd::Tensor<float>> waves;
++            for (int64_t stream = 0; stream < streams; ++stream) {
+                 auto get_graph = [&]() -> ggml_cgraph* {
+                     auto latent     = make_input(latent_tensor);
+                     auto runner_ctx = get_context();
+-                    auto waveform   = model.decode(&runner_ctx, latent, upto);
++                    auto wave       = model.decode_stream(&runner_ctx, latent, stream);
+                     auto graph      = new_graph_custom(kAudioVaeGraphSize);
+-                    ggml_build_forward_expand(graph, waveform);
+-                    LOG_INFO("audio decode stage %d: %d nodes", upto, ggml_graph_n_nodes(graph));
++                    ggml_build_forward_expand(graph, wave);
++                    LOG_INFO("audio decode stream %lld: %d nodes", (long long) stream,
++                             ggml_graph_n_nodes(graph));
+                     return graph;
+                 };
+-                return GGMLRunner::compute(get_graph, n_threads, false);
+-            };
+-            // One graph per upsample stage, smallest first. The decoder used to be a
+-            // single 24923 node graph that killed the process without a message; run
+-            // it stage by stage and the last line printed names the stage that does.
+-            for (int upto = 0; upto < BigVGAN::num_upsamples; ++upto) {
+-                auto partial = run(upto);
+-                LOG_INFO("audio decode: through upsample %d ok (%zu values)", upto,
+-                         partial ? partial->numel() : size_t(0));
++                auto wave = restore_trailing_singleton_dims(
++                    GGMLRunner::compute(get_graph, n_threads, false),
++                    4);
++                if (wave.empty()) {
++                    LOG_WARN("audio decode stream %lld produced nothing", (long long) stream);
++                    return {};
++                }
++                LOG_INFO("audio decode stream %lld ok (%zu values)", (long long) stream, wave.numel());
++                waves.push_back(wave);
+             }
+-            auto result = restore_trailing_singleton_dims(run(-1), 4);
++            auto merge_graph = [&]() -> ggml_cgraph* {
++                auto runner_ctx = get_context();
++                std::vector<ggml_tensor*> parts;
++                parts.reserve(waves.size());
++                for (auto& wave : waves) {
++                    parts.push_back(make_input(wave));
++                }
++                ggml_tensor* joined = parts[0];
++                for (size_t i = 1; i < parts.size(); ++i) {
++                    joined = ggml_concat(runner_ctx->ggml_ctx, joined, parts[i], 2);
++                }
++                auto out   = ggml_reshape_4d(runner_ctx->ggml_ctx, joined, joined->ne[0],
++                                             (int64_t) waves.size(), 1, 1);
++                auto graph = new_graph_custom(kAudioVaeGraphSize);
++                ggml_build_forward_expand(graph, out);
++                return graph;
++            };
++            auto result = restore_trailing_singleton_dims(
++                GGMLRunner::compute(merge_graph, n_threads, false),
++                4);
+             int64_t t1 = ggml_time_ms();
+             LOG_INFO("MiniMax-H3 audio VAE decode completed, taking %.2fs",
+                      (t1 - t0) / 1000.f);
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 695578b..4f65ef7 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -274,6 +274,15 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+         runner_end();
+         return std::nullopt;
+     }
++    if (runtime_backend != nullptr) {
++        // What the device has left right before this graph is built and allocated.
++        // A decoder that dies here says nothing, and free video memory is the one
++        // number that separates "no room" from "the allocator refused".
++        size_t dev_free = 0, dev_total = 0;
++        ggml_backend_dev_memory(ggml_backend_get_device(runtime_backend), &dev_free, &dev_total);
++        LOG_INFO("%s: device free %.1f of %.1f MB before the graph", get_desc().c_str(),
++                 dev_free / (1024.0 * 1024.0), dev_total / (1024.0 * 1024.0));
++    }
+     struct RunnerEndGuard {
+         GGMLRunner& runner;
+         bool enabled;
