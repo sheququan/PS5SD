@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Fri, 4 Dec 2026 12:00:00 +0800
+Subject: [PATCH] h3: run the audio decoder one stage per graph
+
+Splitting the clip along time did nothing: the node count comes from the seven
+upsample stages, not from the length of the signal, so the measurement still
+asked 328 MB of a 256 MB heap and the decode was lost.
+
+The decoder is now entered stage by stage -- pre, seven upsamples, post -- with
+each stage's output handed to the next through host memory. A stage is a few
+hundred nodes, which the heap can weigh.
+---
+diff --git a/src/model/vae/minimax_h3_audio_vae.hpp b/src/model/vae/minimax_h3_audio_vae.hpp
+index 63eb634..fe56045 100644
+--- a/src/model/vae/minimax_h3_audio_vae.hpp
++++ b/src/model/vae/minimax_h3_audio_vae.hpp
+@@ -312,6 +312,37 @@ constexpr size_t kAudioVaeGraphSize = 65536;
+                                                                        false);
+         }
+ 
++        // Stage-by-stage entry points: the whole decoder is 12464 nodes and a 328 MB
++        // measurement context against a 256 MB host heap, one stage is a few hundred
++        // nodes and fits.
++        ggml_tensor* pre(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            auto conv_pre = std::dynamic_pointer_cast<LTXV::Conv1D>(blocks["conv_pre"]);
++            return conv_pre->forward(ctx, x);
++        }
++
++        ggml_tensor* upsample(GGMLRunnerContext* ctx, ggml_tensor* x, int i) {
++            auto up          = std::dynamic_pointer_cast<LTXV::ConvTranspose1D>(
++                blocks["ups." + std::to_string(i) + ".0"]);
++            x                = up->forward(ctx, x);
++            ggml_tensor* sum = nullptr;
++            for (int j = 0; j < num_kernels; ++j) {
++                auto block = std::dynamic_pointer_cast<AudioAMPBlock>(
++                    blocks["resblocks." + std::to_string(i * num_kernels + j)]);
++                auto value = block->forward(ctx, x);
++                sum        = sum == nullptr ? value : ggml_add(ctx->ggml_ctx, sum, value);
++            }
++            return ggml_ext_scale(ctx, sum, 1.f / num_kernels);
++        }
++
++        ggml_tensor* post(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            auto activation = std::dynamic_pointer_cast<LTXV::Activation1D>(blocks["activation_post"]);
++            auto conv_post  = std::dynamic_pointer_cast<LTXV::Conv1D>(blocks["conv_post"]);
++            return ggml_clamp(ctx->ggml_ctx,
++                              conv_post->forward(ctx, activation->forward(ctx, x)),
++                              -1.f,
++                              1.f);
++        }
++
+         // upto < 0 runs the whole decoder; otherwise it stops after that many
+         // upsample stages, so a failure can be attributed to one of them.
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, int upto = -1) {
+@@ -430,6 +461,37 @@ constexpr size_t kAudioVaeGraphSize = 65536;
+             return decoder->forward(ctx, dec_in->forward(ctx, stream_latent), upto);
+         }
+ 
++        // The same decode, cut into stages that each get their own graph.
++        ggml_tensor* decode_pre(GGMLRunnerContext* ctx, ggml_tensor* latent, int64_t stream) {
++            GGML_ASSERT(latent->ne[1] == 2 && latent->ne[2] == kLatentChannels);
++            latent = ggml_cont(ctx->ggml_ctx,
++                               ggml_permute(ctx->ggml_ctx, latent, 0, 2, 1, 3));
++
++            auto mean = ggml_reshape_4d(ctx->ggml_ctx, params["latents_mean"], 1, kLatentChannels, 1, 1);
++            auto std  = ggml_reshape_4d(ctx->ggml_ctx, params["latents_std"], 1, kLatentChannels, 1, 1);
++            latent    = ggml_add(ctx->ggml_ctx,
++                                 ggml_mul(ctx->ggml_ctx, latent, std),
++                                 mean);
++
++            auto dec_in     = std::dynamic_pointer_cast<LTXV::Conv1D>(blocks["dec_in_proj"]);
++            auto decoder    = std::dynamic_pointer_cast<BigVGAN>(blocks["decoder"]);
++            int64_t streams = latent->ne[2] * latent->ne[3];
++            GGML_ASSERT(stream >= 0 && stream < streams);
++            latent = ggml_reshape_3d(ctx->ggml_ctx, latent, latent->ne[0], latent->ne[1], streams);
++            auto stream_latent = ggml_ext_slice(ctx, latent, 2, stream, stream + 1);
++            return decoder->pre(ctx, dec_in->forward(ctx, stream_latent));
++        }
++
++        ggml_tensor* decode_upsample(GGMLRunnerContext* ctx, ggml_tensor* x, int stage) {
++            auto decoder = std::dynamic_pointer_cast<BigVGAN>(blocks["decoder"]);
++            return decoder->upsample(ctx, x, stage);
++        }
++
++        ggml_tensor* decode_post(GGMLRunnerContext* ctx, ggml_tensor* x) {
++            auto decoder = std::dynamic_pointer_cast<BigVGAN>(blocks["decoder"]);
++            return decoder->post(ctx, x);
++        }
++
+         ggml_tensor* decode(GGMLRunnerContext* ctx, ggml_tensor* latent, int upto = -1) {
+             GGML_ASSERT(latent->ne[1] == 2 && latent->ne[2] == kLatentChannels);
+             latent = ggml_cont(ctx->ggml_ctx,
+@@ -544,18 +606,34 @@ constexpr size_t kAudioVaeGraphSize = 65536;
+                     const int64_t f0 = chunk * chunk_frames;
+                     const int64_t f1 = std::min(frames, f0 + chunk_frames);
+                     auto piece       = sd::ops::slice(latent_tensor, 0, f0, f1);
+-                    auto get_graph   = [&]() -> ggml_cgraph* {
+-                        auto latent     = make_input(piece);
+-                        auto runner_ctx = get_context();
+-                        auto wave       = model.decode_stream(&runner_ctx, latent, stream);
+-                        auto graph      = new_graph_custom(kAudioVaeGraphSize);
+-                        ggml_build_forward_expand(graph, wave);
+-                        LOG_INFO("audio decode stream %lld chunk %lld: %d nodes", (long long) stream,
+-                                 (long long) chunk, ggml_graph_n_nodes(graph));
+-                        return graph;
++                    auto run_stage = [&](const sd::Tensor<float>& input, int stage) -> sd::Tensor<float> {
++                        auto get_graph   = [&]() -> ggml_cgraph* {
++                            auto x           = make_input(input);
++                            auto runner_ctx  = get_context();
++                            ggml_tensor* out = nullptr;
++                            if (stage == 0) {
++                                out = model.decode_pre(&runner_ctx, x, stream);
++                            } else if (stage <= BigVGAN::num_upsamples) {
++                                out = model.decode_upsample(&runner_ctx, x, stage - 1);
++                            } else {
++                                out = model.decode_post(&runner_ctx, x);
++                            }
++                            auto graph = new_graph_custom(kAudioVaeGraphSize);
++                            ggml_build_forward_expand(graph, out);
++                            LOG_INFO("audio decode stream %lld chunk %lld stage %d: %d nodes",
++                                     (long long) stream, (long long) chunk, stage,
++                                     ggml_graph_n_nodes(graph));
++                            return graph;
++                        };
++                        auto r = GGMLRunner::compute(get_graph, n_threads, false);
++                        return r.has_value() ? *r : sd::Tensor<float>{};
+                     };
++                    auto hidden = run_stage(piece, 0);
++                    for (int stage = 1; stage <= BigVGAN::num_upsamples && !hidden.empty(); ++stage) {
++                        hidden = run_stage(hidden, stage);
++                    }
+                     auto wave = restore_trailing_singleton_dims(
+-                        GGMLRunner::compute(get_graph, n_threads, false),
++                        hidden.empty() ? sd::Tensor<float>{} : run_stage(hidden, BigVGAN::num_upsamples + 1),
+                         4);
+                     if (wave.empty()) {
+                         LOG_WARN("audio decode stream %lld chunk %lld produced nothing",
