@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Fri, 4 Dec 2026 11:00:00 +0800
+Subject: [PATCH] core: weigh a graph only when the weighing fits
+
+Measuring duplicates every tensor into a context sized by the tensor count. The
+audio decoder has enough of them to ask 328 MB, and the console's host heap is
+capped at 256 MB by the title's page table -- a limit that cannot be raised
+(the title refuses to launch with a larger one). ggml then aborts the run and
+the track is lost.
+
+When the request does not fit, reserve from the widest tensor instead. An
+over-estimate costs device memory, and there is 840 MB free; the abort costs
+the whole runway.
+---
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index ee068c7..ea0a346 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -167,6 +167,25 @@ namespace sd {
+         // steps decides whether a decode runs at all.
+         LOG_VERBOSE("measure: %zu tensors, %d nodes, host context %.2f MB",
+                     tensors.size(), ggml_graph_n_nodes(graph), host_need / (1024.0 * 1024.0));
++        // The context duplicates every tensor to weigh the graph. On the console the
++        // host heap is capped at 256 MB by the title's page table, and a 12k node
++        // decoder asks 328 MB of it -- ggml then aborts the whole run. When the
++        // request cannot fit, skip the weighing and reserve from the widest tensor
++        // instead: an over-estimate costs device memory, an abort costs the track.
++        void* probe = std::malloc(host_need);
++        if (probe == nullptr) {
++            size_t widest = 0;
++            for (auto* tensor : tensors) {
++                widest = std::max(widest, ggml_nbytes(tensor));
++            }
++            const size_t guess = widest * 8;
++            LOG_WARN("measure: %zu MB context does not fit the host; reserving %.1f MB from the widest tensor",
++                     host_need / (1024 * 1024), guess / (1024.0 * 1024.0));
++            Measurement result;
++            result.buffers.push_back({backend_, guess});
++            return result;
++        }
++        std::free(probe);
+         auto context = ggml_init({host_need, nullptr, true});
+         if (context == nullptr) {
+             LOG_WARN("measure: ggml_init refused %.2f MB", host_need / (1024.0 * 1024.0));
