@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Fri, 4 Dec 2026 11:30:00 +0800
+Subject: [PATCH] h3: decode the audio four latent frames at a time
+
+The whole clip in one graph asks 328 MB of host for the measurement alone, and
+the console's heap is capped at 256 MB by the title's page table -- a limit the
+system will not let the title raise. Whether the decode survived came down to
+how fragmented the heap was at that moment.
+
+Four frames per graph, per stream, keeps every request small and makes the
+result independent of the allocator's mood. The pieces are concatenated in one
+final graph, chunks along time and the two streams along the channel axis.
+---
+diff --git a/src/model/vae/minimax_h3_audio_vae.hpp b/src/model/vae/minimax_h3_audio_vae.hpp
+index f3885da..63eb634 100644
+--- a/src/model/vae/minimax_h3_audio_vae.hpp
++++ b/src/model/vae/minimax_h3_audio_vae.hpp
+@@ -530,42 +530,59 @@ constexpr size_t kAudioVaeGraphSize = 65536;
+         sd::Tensor<float> decode(int n_threads,
+                                  const sd::Tensor<float>& latent_tensor) override {
+             int64_t t0            = ggml_time_ms();
++            const int64_t frames  = latent_tensor.shape()[0];
+             const int64_t streams = latent_tensor.shape()[1];
+-            std::vector<sd::Tensor<float>> waves;
++            // Decode a few latent frames at a time. The whole clip in one graph asks
++            // 328 MB of host for the measurement alone, and the console's heap is
++            // capped at 256 MB by the title's page table, so the decode was lost to
++            // luck with the allocator. Chunks of four keep every request small.
++            const int64_t chunk_frames = 4;
++            const int64_t chunks       = (frames + chunk_frames - 1) / chunk_frames;
++            std::vector<std::vector<sd::Tensor<float>>> waves(streams);
+             for (int64_t stream = 0; stream < streams; ++stream) {
+-                auto get_graph = [&]() -> ggml_cgraph* {
+-                    auto latent     = make_input(latent_tensor);
+-                    auto runner_ctx = get_context();
+-                    auto wave       = model.decode_stream(&runner_ctx, latent, stream);
+-                    auto graph      = new_graph_custom(kAudioVaeGraphSize);
+-                    ggml_build_forward_expand(graph, wave);
+-                    LOG_INFO("audio decode stream %lld: %d nodes", (long long) stream,
+-                             ggml_graph_n_nodes(graph));
+-                    return graph;
+-                };
+-                auto wave = restore_trailing_singleton_dims(
+-                    GGMLRunner::compute(get_graph, n_threads, false),
+-                    4);
+-                if (wave.empty()) {
+-                    LOG_WARN("audio decode stream %lld produced nothing", (long long) stream);
+-                    return {};
++                for (int64_t chunk = 0; chunk < chunks; ++chunk) {
++                    const int64_t f0 = chunk * chunk_frames;
++                    const int64_t f1 = std::min(frames, f0 + chunk_frames);
++                    auto piece       = sd::ops::slice(latent_tensor, 0, f0, f1);
++                    auto get_graph   = [&]() -> ggml_cgraph* {
++                        auto latent     = make_input(piece);
++                        auto runner_ctx = get_context();
++                        auto wave       = model.decode_stream(&runner_ctx, latent, stream);
++                        auto graph      = new_graph_custom(kAudioVaeGraphSize);
++                        ggml_build_forward_expand(graph, wave);
++                        LOG_INFO("audio decode stream %lld chunk %lld: %d nodes", (long long) stream,
++                                 (long long) chunk, ggml_graph_n_nodes(graph));
++                        return graph;
++                    };
++                    auto wave = restore_trailing_singleton_dims(
++                        GGMLRunner::compute(get_graph, n_threads, false),
++                        4);
++                    if (wave.empty()) {
++                        LOG_WARN("audio decode stream %lld chunk %lld produced nothing",
++                                 (long long) stream, (long long) chunk);
++                        return {};
++                    }
++                    LOG_INFO("audio decode stream %lld chunk %lld ok (%zu values)", (long long) stream,
++                             (long long) chunk, wave.numel());
++                    waves[stream].push_back(wave);
+                 }
+-                LOG_INFO("audio decode stream %lld ok (%zu values)", (long long) stream, wave.numel());
+-                waves.push_back(wave);
+             }
+             auto merge_graph = [&]() -> ggml_cgraph* {
+                 auto runner_ctx = get_context();
+-                std::vector<ggml_tensor*> parts;
+-                parts.reserve(waves.size());
+-                for (auto& wave : waves) {
+-                    parts.push_back(make_input(wave));
++                std::vector<ggml_tensor*> per_stream;
++                for (size_t s = 0; s < waves.size(); ++s) {
++                    ggml_tensor* joined = make_input(waves[s][0]);
++                    for (size_t c = 1; c < waves[s].size(); ++c) {
++                        joined = ggml_concat(runner_ctx.ggml_ctx, joined, make_input(waves[s][c]), 0);
++                    }
++                    per_stream.push_back(joined);
+                 }
+-                ggml_tensor* joined = parts[0];
+-                for (size_t i = 1; i < parts.size(); ++i) {
+-                    joined = ggml_concat(runner_ctx.ggml_ctx, joined, parts[i], 2);
++                ggml_tensor* all = per_stream[0];
++                for (size_t s = 1; s < per_stream.size(); ++s) {
++                    all = ggml_concat(runner_ctx.ggml_ctx, all, per_stream[s], 2);
+                 }
+-                auto out   = ggml_reshape_4d(runner_ctx.ggml_ctx, joined, joined->ne[0],
+-                                             (int64_t) waves.size(), 1, 1);
++                auto out   = ggml_reshape_4d(runner_ctx.ggml_ctx, all, all->ne[0],
++                                             (int64_t) per_stream.size(), 1, 1);
+                 auto graph = new_graph_custom(kAudioVaeGraphSize);
+                 ggml_build_forward_expand(graph, out);
+                 return graph;
