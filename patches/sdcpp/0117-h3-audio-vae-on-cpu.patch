@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Fri, 4 Dec 2026 12:35:00 +0800
+Subject: [PATCH] h3: run the audio decoder on the CPU
+
+Its first stage is 27 nodes and 56 MB of weights and the Vulkan backend still
+takes the process down when it runs it, so the decoder's ops -- ConvTranspose1D
+and Snake -- are what RADV cannot do, not the size of anything. The whole
+decoder is small; the CPU can run it, and a track is better than a silent film.
+---
+diff --git a/src/pipeline/model_builders.cpp b/src/pipeline/model_builders.cpp
+index afc0ce8..197c1fa 100644
+--- a/src/pipeline/model_builders.cpp
++++ b/src/pipeline/model_builders.cpp
+@@ -232,7 +232,11 @@ namespace sd::model_builders {
+ 
+         if (options.use_audio_vae) {
+             if (find_model_traits(version)->vae_kind == ModelVAEKind::MINIMAX_H3) {
+-                result.audio = std::make_shared<MiniMaxH3::AudioVAERunner>(ctx.backends.runtime_backend(SDBackendModule::VAE),
++                // The H3 audio decoder is ConvTranspose1D and Snake, and the Vulkan
++                // backend takes the process down when it runs them -- at 27 nodes and
++                // 56 MB, so it is not a matter of size. On the CPU it is small enough
++                // to run at all; the graph is a few hundred nodes.
++                result.audio = std::make_shared<MiniMaxH3::AudioVAERunner>(sd_backend_cpu_init(),
+                                                                            tensor_storage_map,
+                                                                            "",
+                                                                            weight_manager);
