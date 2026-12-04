@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Fri, 4 Dec 2026 13:10:00 +0800
+Subject: [PATCH] core: give the audio VAE a module of its own, on the CPU
+
+Passing a CPU backend to the runner's constructor changed nothing: the weights
+and the session are placed by the module the runner is registered under, and
+that was VAE -- the Vulkan one -- so the decoder still ran on the device that
+takes the process down.
+
+AUDIO_VAE is a module now, resolved to the CPU backend, so the weights, the
+session and the graph all land where they can run.
+---
+diff --git a/src/core/ggml_extend_backend.h b/src/core/ggml_extend_backend.h
+index 037ef0d..99217b2 100644
+--- a/src/core/ggml_extend_backend.h
++++ b/src/core/ggml_extend_backend.h
+@@ -22,6 +22,7 @@ enum class SDBackendModule {
+     UPSCALER,
+     DETECTOR,
+     AUDIO_ENCODER,
++    AUDIO_VAE,
+ };
+ 
+ struct SDBackendAssignment {
+diff --git a/src/core/ggml_extend_backend.cpp b/src/core/ggml_extend_backend.cpp
+index 70f2ae2..f565ea3 100644
+--- a/src/core/ggml_extend_backend.cpp
++++ b/src/core/ggml_extend_backend.cpp
+@@ -854,7 +854,8 @@ static bool parse_operation_assignment(const std::string& spec, SDBackendAssignm
+                     break;
+                 case SDBackendModule::TE:
+                 case SDBackendModule::CLIP_VISION:
+-                case SDBackendModule::AUDIO_ENCODER:
++                case SDBackendModule::AUDIO_VAE:/n            return "audio_vae";
++        case SDBackendModule::AUDIO_ENCODER:
+                     if (!convolution) {
+                         break;
+                     }
+@@ -937,6 +938,12 @@ static std::string primary_device_name(const std::string& value) {
+ }
+ 
+ ggml_backend_t SDBackendManager::runtime_backend(SDBackendModule module) {
++    // The H3 audio decoder is ConvTranspose1D and Snake, and the Vulkan backend takes
++    // the process down when it runs them -- at 27 nodes and 56 MB of weights, so it is
++    // the ops and not the size. On the CPU it is small enough to run at all.
++    if (module == SDBackendModule::AUDIO_VAE) {
++        return init_cached_backend("CPU");
++    }
+     return init_cached_backend(primary_device_name(runtime_assignment_.get(module)));
+ }
+ 
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 698fb3a..b8915c8 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -1133,7 +1133,7 @@ bool StableDiffusionGGML::build_vae_runners() {
+     }
+     return register_runner_params(ModelComponent::VAE, first_stage_model, SDBackendModule::VAE) &&
+            register_runner_params(ModelComponent::PreviewVAE, preview_vae, SDBackendModule::VAE) &&
+-           register_runner_params(ModelComponent::AudioVAE, audio_vae_model, SDBackendModule::VAE);
++           register_runner_params(ModelComponent::AudioVAE, audio_vae_model, SDBackendModule::AUDIO_VAE);
+ }
+ 
+ bool StableDiffusionGGML::build_control_net_runner() {
+diff --git a/src/pipeline/model_builders.cpp b/src/pipeline/model_builders.cpp
+index afc0ce8..0faf68b 100644
+--- a/src/pipeline/model_builders.cpp
++++ b/src/pipeline/model_builders.cpp
+@@ -232,7 +232,7 @@ namespace sd::model_builders {
+ 
+         if (options.use_audio_vae) {
+             if (find_model_traits(version)->vae_kind == ModelVAEKind::MINIMAX_H3) {
+-                result.audio = std::make_shared<MiniMaxH3::AudioVAERunner>(ctx.backends.runtime_backend(SDBackendModule::VAE),
++                result.audio = std::make_shared<MiniMaxH3::AudioVAERunner>(ctx.backends.runtime_backend(SDBackendModule::AUDIO_VAE),
+                                                                            tensor_storage_map,
+                                                                            "",
+                                                                            weight_manager);
