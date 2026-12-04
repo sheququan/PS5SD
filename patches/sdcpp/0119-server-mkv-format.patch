@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Fri, 4 Dec 2026 15:45:00 +0800
+Subject: [PATCH] server: offer mkv, which is what the muxer writes anyway
+
+libwebm puts DocType "matroska" in the header; the file was never a WebM
+document, only named like one. That name is why the PCM track goes unplayed:
+WebM does not allow PCM, Matroska does.
+
+Same bytes, an honest extension. "webm" still works for anyone who wants it.
+---
+diff --git a/examples/server/runtime.cpp b/examples/server/runtime.cpp
+index 5d08bba..e1b336d 100644
+--- a/examples/server/runtime.cpp
++++ b/examples/server/runtime.cpp
+@@ -229,6 +229,9 @@ std::vector<std::string> supported_vid_output_formats() {
+     std::vector<std::string> formats;
+ #ifdef SD_USE_WEBM
+     formats.push_back("webm");
++    // The muxer already writes a Matroska document; the extension is what stops
++    // players from reading the PCM track, which WebM does not allow.
++    formats.push_back("mkv");
+ #endif
+ #ifdef SD_USE_WEBP
+     formats.push_back("webp");
+diff --git a/examples/common/media_io.cpp b/examples/common/media_io.cpp
+index e878c88..39a30dd 100644
+--- a/examples/common/media_io.cpp
++++ b/examples/common/media_io.cpp
+@@ -1342,7 +1342,10 @@ std::vector<uint8_t> create_video_from_sd_images_to_vector(const std::string& ou
+     }
+ 
+ #ifdef SD_USE_WEBM
+-    if (format == "webm") {
++    if (format == "webm" || format == "mkv") {
++        // Same bytes: libwebm writes DocType "matroska", and PCM audio is legal
++        // there. Only the extension differs, and it is what tells a player to
++        // accept the PCM track instead of rejecting it as a WebM violation.
+         return create_webm_from_sd_images_to_vector(images, num_images, fps, quality, audio, parameters);
+     }
+ #endif
