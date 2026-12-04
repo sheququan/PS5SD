@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ps5sd <ps5sd@localhost>
-Date: Fri, 4 Dec 2026 13:10:00 +0800
+Date: Fri, 4 Dec 2026 13:20:00 +0800
 Subject: [PATCH] core: give the audio VAE a module of its own, on the CPU
 
 Passing a CPU backend to the runner's constructor changed nothing: the weights
@@ -24,32 +24,39 @@ index 037ef0d..99217b2 100644
  
  struct SDBackendAssignment {
 diff --git a/src/core/ggml_extend_backend.cpp b/src/core/ggml_extend_backend.cpp
-index 70f2ae2..f565ea3 100644
+index 70f2ae2..090daa3 100644
 --- a/src/core/ggml_extend_backend.cpp
 +++ b/src/core/ggml_extend_backend.cpp
-@@ -854,7 +854,8 @@ static bool parse_operation_assignment(const std::string& spec, SDBackendAssignm
+@@ -850,6 +850,7 @@ static bool parse_operation_assignment(const std::string& spec, SDBackendAssignm
+             switch (setting.first) {
+                 case SDBackendModule::DIFFUSION:
+                 case SDBackendModule::VAE:
++                case SDBackendModule::AUDIO_VAE:
+                 case SDBackendModule::CONTROL_NET:
                      break;
                  case SDBackendModule::TE:
-                 case SDBackendModule::CLIP_VISION:
--                case SDBackendModule::AUDIO_ENCODER:
-+                case SDBackendModule::AUDIO_VAE:/n            return "audio_vae";
-+        case SDBackendModule::AUDIO_ENCODER:
-                     if (!convolution) {
-                         break;
-                     }
 @@ -937,6 +938,12 @@ static std::string primary_device_name(const std::string& value) {
  }
  
  ggml_backend_t SDBackendManager::runtime_backend(SDBackendModule module) {
 +    // The H3 audio decoder is ConvTranspose1D and Snake, and the Vulkan backend takes
 +    // the process down when it runs them -- at 27 nodes and 56 MB of weights, so it is
-+    // the ops and not the size. On the CPU it is small enough to run at all.
++    // the ops and not the size.
 +    if (module == SDBackendModule::AUDIO_VAE) {
 +        return init_cached_backend("CPU");
 +    }
      return init_cached_backend(primary_device_name(runtime_assignment_.get(module)));
  }
  
+@@ -1201,6 +1208,8 @@ const char* sd_backend_module_name(SDBackendModule module) {
+             return "clip_vision";
+         case SDBackendModule::VAE:
+             return "vae";
++        case SDBackendModule::AUDIO_VAE:
++            return "audio_vae";
+         case SDBackendModule::CONTROL_NET:
+             return "controlnet";
+         case SDBackendModule::PHOTOMAKER:
 diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
 index 698fb3a..b8915c8 100644
 --- a/src/pipeline/diffusion_engine.cpp
