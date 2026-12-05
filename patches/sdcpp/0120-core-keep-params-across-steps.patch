@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ps5sd <ps5sd@localhost>
+Date: Sat, 5 Dec 2026 08:30:00 +0800
+Subject: [PATCH] core: keep the params of a run that asked for the same ones
+
+H3 samples in a loop of separate graph runs, each asking for exactly the
+same 10.9 GB of DiT weights. Every run ended with the weights evicted and
+the backend buffer cache dropped, so the next step read them from the model
+file again: on the PS5 that is about 8 s a step, a quarter of sampling.
+
+Keep them when the run asked for the set the previous run had; evict and
+clear the cache as before when it did not (the step to the VAE, a module
+switch). The activation workspace is still released every run, so this does
+not hold anything but weights, and it needs no switch: a series of runs
+with one weight set is exactly the case it is for.
+---
+diff --git a/src/core/execution_engine.h b/src/core/execution_engine.h
+--- a/src/core/execution_engine.h
++++ b/src/core/execution_engine.h
+@@ -50,6 +50,7 @@
+         GraphCutTensorCache cut_cache_;
+         ComputeWorkspace workspace_;
+         std::unordered_set<ggml_tensor*> params_;
++        std::unordered_set<ggml_tensor*> last_params_;
+         std::vector<ggml_backend_t> extra_backends_;
+         size_t max_backend_bytes_ = 0;
+         bool layer_split_enabled_ = false;
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -861,16 +861,24 @@
+         session.cut_cache_.clear();
+         session.logged_compute_bytes_.clear();
+         session.logged_segment_count_ = 0;
++        // A sampling loop is a series of runs that ask for one weight set; evicting
++        // between them reads the whole model back from disk (8 s a step on the PS5).
++        const bool params_changed = session.params_ != session.last_params_;
++        session.last_params_      = session.params_;
+         if (auto manager = session.residency_manager_.lock()) {
+             manager->clear_prefetched_params(session.owner_id());
+-            std::vector<ggml_tensor*> params(session.params_.begin(), session.params_.end());
+-            manager->evict_compute_backend_params(params);
++            if (params_changed) {
++                std::vector<ggml_tensor*> params(session.params_.begin(), session.params_.end());
++                manager->evict_compute_backend_params(params);
++            }
+             manager->remove_runtime_owner(session.owner_id());
+         }
+-        session.params_.clear();
+-        sd_backend_clear_buffer_cache(session.backend_);
+-        for (auto backend : session.extra_backends_) {
+-            sd_backend_clear_buffer_cache(backend);
++        if (params_changed) {
++            session.params_.clear();
++            sd_backend_clear_buffer_cache(session.backend_);
++            for (auto backend : session.extra_backends_) {
++                sd_backend_clear_buffer_cache(backend);
++            }
+         }
+         session.started_ = false;
+     }
